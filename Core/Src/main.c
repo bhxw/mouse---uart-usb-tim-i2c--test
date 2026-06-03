@@ -29,19 +29,47 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
-uint8_t mouseReport[4] = {0};
-extern USBD_HandleTypeDef hUsbDeviceFS;
-int16_t Acc_x = 0;
-int16_t Acc_y = 0;
-int16_t Acc_z = 0;
-int16_t Gyro_x = 0;
-int16_t Gyro_y = 0;
-int16_t Gyro_z = 0;
-int8_t temp = 0;
-uint8_t flag_mpu6050 = 0;
+/* ===== 空中鼠标：分向灵敏度校准 ===== */
 
-float real_Gyro_dx,real_Gyro_dy,real_Gyro_dz = 0;
-float real_Acc_x,real_Acc_y,real_Acc_z,real_Gyro_x,real_Gyro_y,real_Gyro_z,text_float= 0;
+/* 校准状态机 */
+typedef enum {
+    CALIB_ZERO  = 0,   /* 阶段0: 静止零偏采集 */
+    CALIB_RANGE,       /* 阶段1: 全方位摆动，记录各方向最大角速度 */
+    RUNNING            /* 阶段2: 正常运行，使用分向增益 */
+} CalibState_t;
+
+/* ---- 外设句柄 & 传感器原始数据 ---- */
+uint8_t       mouseReport[4] = {0};
+extern USBD_HandleTypeDef hUsbDeviceFS;
+int16_t       Acc_x  = 0, Acc_y  = 0, Acc_z  = 0;
+int16_t       Gyro_x = 0, Gyro_y = 0, Gyro_z = 0;
+uint8_t       flag_mpu6050 = 0;
+
+/* ---- 校准变量 ---- */
+CalibState_t  calib_state  = CALIB_ZERO;
+uint16_t      calib_cnt    = 0;
+float         bias_x = 0.0f, bias_y = 0.0f, bias_z = 0.0f;  /* 零偏 (°/s) */
+
+/* 各方向最大角速度 (°/s)，初始 1.0 防除零 */
+float         max_z_pos = 1.0f, max_z_neg = 1.0f;   /* Z轴: 右(+)/左(-) */
+float         max_x_pos = 1.0f, max_x_neg = 1.0f;   /* X轴: 上(+)/下(-) */
+
+/* 分方向增益: 使每个方向的"最大舒适摆幅"映射到相同的目标光标速度 */
+float         gain_z_pos = 0.75f, gain_z_neg = 0.75f;  /* 右/左 */
+float         gain_x_pos = 0.25f, gain_x_neg = 0.25f;  /* 上/下 */
+
+/* ---- 实时角速度 (°/s)，去零偏后 ---- */
+float         gyro_x_dps = 0.0f, gyro_y_dps = 0.0f, gyro_z_dps = 0.0f;
+
+/* ---- 可调参数 ---- */
+#define CALIB_ZERO_SAMPLES   50      /* 零偏校准采样数 */
+#define CALIB_RANGE_SAMPLES  300     /* 量程校准采样数 (~3秒 @100Hz) */
+#define TARGET_SPEED         25.0f   /* 目标光标速度：最大摆幅时映射到此值 */
+#define DEAD_ZONE_DPS        3.0f    /* 角速度死区 (°/s)，低于此值视为静止 */
+
+/* MPU6050 陀螺灵敏度常数: ±500°/s 量程 = 65.6 LSB/(°/s) */
+#define GYRO_SCALE           65.6f
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -111,72 +139,107 @@ int main(void)
   MX_I2C1_Init();
   MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-	MPU6050_Init();
-	HAL_TIM_Base_Start_IT(&htim2);
-	text_float = 0xFFFF/16.4;
-	
-	for (uint8_t i = 0; i<50;i++)
-		{
-		MPU6050_GetData((int16_t*)&Acc_x, (int16_t*)&Acc_y, (int16_t*)&Acc_z,(int16_t*)&Gyro_x, (int16_t*)&Gyro_y, (int16_t*)&Gyro_z);
-		real_Gyro_dx += (Gyro_x  )/65.6;
-		real_Gyro_dy += (Gyro_y )/65.6;
-		real_Gyro_dz += (Gyro_z )/65.6;
-		}
-		real_Gyro_dx /=50; 
-		real_Gyro_dy /=50; 
-		real_Gyro_dz /=50; 
-			   
-        mouseReport[0] = 0x00;   
-        mouseReport[1] = 0;      
-        mouseReport[2] = 0;       
-        mouseReport[3] = 0;	
+  MPU6050_Init();
+  HAL_Delay(50);   /* 等待 MPU6050 上电稳定 */
+  HAL_TIM_Base_Start_IT(&htim2);
+
+  /* ===== 阶段0: 零偏校准 — 手指保持静止 ===== */
+  printf("AirMouse: Phase0 - keep finger still...\r\n");
+  {
+      int32_t sum_x = 0, sum_y = 0, sum_z = 0;
+      for (uint8_t i = 0; i < CALIB_ZERO_SAMPLES; i++) {
+          MPU6050_GetData((int16_t*)&Acc_x, (int16_t*)&Acc_y, (int16_t*)&Acc_z,
+                          (int16_t*)&Gyro_x, (int16_t*)&Gyro_y, (int16_t*)&Gyro_z);
+          sum_x += Gyro_x;   /* 累加原始ADC值，避免循环内除法精度损失 */
+          sum_y += Gyro_y;
+          sum_z += Gyro_z;
+      }
+      bias_x = (sum_x / (float)CALIB_ZERO_SAMPLES) / GYRO_SCALE;
+      bias_y = (sum_y / (float)CALIB_ZERO_SAMPLES) / GYRO_SCALE;
+      bias_z = (sum_z / (float)CALIB_ZERO_SAMPLES) / GYRO_SCALE;
+      printf("AirMouse: bias X=%.2f Y=%.2f Z=%.2f dps\r\n", bias_x, bias_y, bias_z);
+  }
+
+  /* ===== 阶段1: 量程校准 — 手指做全方位摆动 ===== */
+  printf("AirMouse: Phase1 - move finger in ALL directions!\r\n");
+  calib_state = CALIB_RANGE;
+  calib_cnt   = 0;
+
+  mouseReport[0] = 0x00;
+  mouseReport[1] = 0;
+  mouseReport[2] = 0;
+  mouseReport[3] = 0;
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-		
-		   
-    
-				
+      if (flag_mpu6050) {
+          flag_mpu6050 = 0;
+          MPU6050_GetData((int16_t*)&Acc_x, (int16_t*)&Acc_y, (int16_t*)&Acc_z,
+                          (int16_t*)&Gyro_x, (int16_t*)&Gyro_y, (int16_t*)&Gyro_z);
 
-		
-		//		printf("hellp world");
-//		
-//		HAL_UART_Transmit(&huart1,(uint8_t *)&text_char,1,1000);
-		if(flag_mpu6050){
-			MPU6050_GetData((int16_t*)&Acc_x, (int16_t*)&Acc_y, (int16_t*)&Acc_z,(int16_t*)&Gyro_x, (int16_t*)&Gyro_y, (int16_t*)&Gyro_z);
-//			real_Acc_x = Acc_x / 2048;
-//		real_Acc_y = Acc_y / 2048;
-//		real_Acc_z = Acc_z / 2048;
-//		real_Gyro_x = Gyro_x/16.4;
-//				real_Gyro_x = Gyro_x/16.4;
-//		real_Gyro_y = Gyro_y/16.4;
-//		real_Gyro_z = Gyro_z/16.4;
+          /* 去零偏，得到真实角速度 (°/s) */
+          gyro_x_dps = Gyro_x / GYRO_SCALE - bias_x;
+          gyro_y_dps = Gyro_y / GYRO_SCALE - bias_y;
+          gyro_z_dps = Gyro_z / GYRO_SCALE - bias_z;
 
-	
-		real_Gyro_x = (Gyro_x  )/65.6 - real_Gyro_dx;
-		real_Gyro_y = (Gyro_y )/65.6 - real_Gyro_dy;
-		real_Gyro_z = (Gyro_z )/65.6 - real_Gyro_dz;
-		
+          switch (calib_state) {
 
-//		printf("%0.2f %0.2f %0.2f %0.2f\r\n",real_Gyro_x,real_Gyro_y,real_Gyro_z,text_float);
-		 
-//        mouseReport[1] = (int8_t)(0.04*real_Gyro_x);      
-//        mouseReport[2] = (int8_t)(0.04*real_Gyro_y);
-				
-				temp = -(int8_t)(0.75*real_Gyro_z);
-        mouseReport[1] = (temp > 10 || temp < -10) ? temp : 0; 
-				temp = -(int8_t)(0.25*real_Gyro_x);				
-        mouseReport[2] = (temp > 10 || temp < -10) ? temp : 0;				
-//        mouseReport[1] = -10;      
-//       mouseReport[2] = -10; 
-				if(mouseReport[2]!=0 || mouseReport[1]!=0)
-				{USBD_HID_SendReport(&hUsbDeviceFS,(uint8_t *)&mouseReport,sizeof(mouseReport));}
-				flag_mpu6050 = 0;
-			}
-			//HAL_Delay(10);
+          /* ---- 阶段1: 量程采集 ---- */
+          case CALIB_RANGE:
+              /* 更新各方向最大角速度 (取绝对值) */
+              if (gyro_z_dps > max_z_pos) max_z_pos = gyro_z_dps;
+              if (gyro_z_dps < -max_z_neg) max_z_neg = -gyro_z_dps;
+              if (gyro_x_dps > max_x_pos) max_x_pos = gyro_x_dps;
+              if (gyro_x_dps < -max_x_neg) max_x_neg = -gyro_x_dps;
+
+              if (++calib_cnt >= CALIB_RANGE_SAMPLES) {
+                  /* 计算分向增益: gain = TARGET / max，将各方向最大值归一化到相同光标速度 */
+                  gain_z_pos = TARGET_SPEED / max_z_pos;
+                  gain_z_neg = TARGET_SPEED / max_z_neg;
+                  gain_x_pos = TARGET_SPEED / max_x_pos;
+                  gain_x_neg = TARGET_SPEED / max_x_neg;
+                  calib_state = RUNNING;
+                  printf("AirMouse: Phase2 - RUNNING!\r\n");
+                  printf("  max: Z+=%.0f Z-=%.0f X+=%.0f X-=%.0f dps\r\n",
+                         max_z_pos, max_z_neg, max_x_pos, max_x_neg);
+                  printf("  gain: Z+=%.3f Z-=%.3f X+=%.3f X-=%.3f\r\n",
+                         gain_z_pos, gain_z_neg, gain_x_pos, gain_x_neg);
+              }
+              break;
+
+          /* ---- 阶段2: 正常运行 ---- */
+          case RUNNING: {
+              int8_t dx = 0, dy = 0;
+
+              /* Z轴角速度 → 水平光标 (dx)：根据符号选用左/右增益 */
+              if (gyro_z_dps > DEAD_ZONE_DPS)
+                  dx = -(int8_t)(gain_z_pos * gyro_z_dps);
+              else if (gyro_z_dps < -DEAD_ZONE_DPS)
+                  dx = -(int8_t)(gain_z_neg * gyro_z_dps);
+
+              /* X轴角速度 → 垂直光标 (dy)：根据符号选用上/下增益 */
+              if (gyro_x_dps > DEAD_ZONE_DPS)
+                  dy = -(int8_t)(gain_x_pos * gyro_x_dps);
+              else if (gyro_x_dps < -DEAD_ZONE_DPS)
+                  dy = -(int8_t)(gain_x_neg * gyro_x_dps);
+
+              /* 仅在光标有位移时发送HID报告 */
+              if (dx != 0 || dy != 0) {
+                  mouseReport[1] = dx;
+                  mouseReport[2] = dy;
+                  USBD_HID_SendReport(&hUsbDeviceFS, (uint8_t*)mouseReport, sizeof(mouseReport));
+              }
+              break;
+          }
+
+          default:
+              break;
+          }
+      }
+      //HAL_Delay(10);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -233,21 +296,19 @@ void SystemClock_Config(void)
 /* USER CODE BEGIN 4 */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-	static uint8_t i = 0;
-	i++;
-	if(i==10)
-	{
-		i = 0;
-		flag_mpu6050 = 1;
-	}
+    static uint8_t i = 0;
+    i++;
+    if (i == 10) {
+        i = 0;
+        flag_mpu6050 = 1;
+    }
 }
 
-int fputc(int ch,FILE *f)
+int fputc(int ch, FILE *f)
 {
-	HAL_UART_Transmit(&huart1,(uint8_t *)&ch,1,1000);
-	
-	return ch;
-}	
+    HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, 1000);
+    return ch;
+}
 
 /* USER CODE END 4 */
 
