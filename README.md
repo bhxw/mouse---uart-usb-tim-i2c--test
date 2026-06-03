@@ -1,6 +1,6 @@
 # Air Mouse — 空中鼠标 (STM32 + MPU6050 + USB HID)
 
-基于 STM32F103C8 + MPU6050 的空中鼠标项目，将 MPU6050 绑在食指上，通过食指运动控制光标。使用 USB HID 协议模拟鼠标，陀螺仪角速度直接映射到光标位移。
+基于 STM32F103C8 + MPU6050 的空中鼠标，MPU6050 绑在右手食指上，通过食指运动控制光标。USB HID 协议模拟鼠标，陀螺仪角速度直接映射到光标位移。
 
 ## 硬件平台
 
@@ -16,7 +16,7 @@
 ## 项目结构
 
 ```
-Core/Src/main.c              — 主程序（校准、数据处理、HID发送）
+Core/Src/main.c              — 主程序（3阶段校准、分向增益、HID发送）
 Core/Src/tim.c               — TIM2 定时器 (1KHz中断，10分频→100Hz采样)
 Core/Src/i2c.c               — I2C1 驱动
 Core/Src/usart.c             — USART1 调试串口
@@ -27,16 +27,30 @@ USB_DEVICE/App/usb_device.c  — USB HID 设备初始化
 USB_DEVICE/App/usbd_desc.c   — USB 设备描述符
 ```
 
-## 数据处理流水线
+## 校准流水线 (已实现)
 
 ```
-TIM2 1KHz中断 → 每10次(~100Hz)置flag
-  → 主循环读取MPU6050 (14字节突发, gyro ±500°/s)
-  → gyro_raw / 65.6  (LSB→°/s)
-  → 减去初始零偏 (50次平均)
-  → 方向映射+死区 (±10)
-  → USB HID Report [buttons, dx, dy, wheel]
+上电 → Phase0: 静止50样本零偏采集
+     → Phase1: 3秒全方向摆动，记录 X/Z 正负向最大角速度
+     → Phase2: 四方向独立增益运行
+
+运行时:
+  TIM2 1KHz → 每10次(~100Hz)置flag
+    → MPU6050 14字节突发读取
+    → gyro_raw / 65.6 - bias → °/s
+    → 按符号选增益 (gain_Z+/Z-/X+/X-) = TARGET_SPEED / 对应max
+    → 死区 3°/s
+    → USB HID Report [buttons, dx, dy, wheel]
 ```
+
+### 可调参数 (main.c 宏定义)
+
+| 宏 | 默认值 | 含义 |
+|----|--------|------|
+| `CALIB_RANGE_SAMPLES` | 300 | 量程校准时长 (~3s @100Hz) |
+| `TARGET_SPEED` | 25.0 | 最大摆幅映射到的光标速度 |
+| `DEAD_ZONE_DPS` | 3.0 | 角速度死区 (°/s) |
+| `GYRO_SCALE` | 65.6f | ±500°/s 量程灵敏度 |
 
 ### 关键配置
 
@@ -46,74 +60,28 @@ TIM2 1KHz中断 → 每10次(~100Hz)置flag
 | 加计量程 | ±2g (0x00) | ACCEL_CONFIG |
 | 采样率 | 1KHz÷9 ≈ 111Hz | SMPLRT_DIV=0x08 |
 | DLPF 带宽 | ~5Hz (0x06) | CONFIG |
-| 鼠标更新率 | ~100Hz | TIM2 1ms×10 |
-| Z→dx 增益 | 0.75 | 偏航→水平光标 |
-| X→dy 增益 | 0.25 | 俯仰→垂直光标 |
-| 死区 | ±10 | 抑制微小抖动 |
 
 ---
 
-## 待优化问题清单
+## 问题清单
 
-### 🔴 P0 — 手指运动的不对称补偿（当前开发中）
+### ✅ P0 — 手指运动不对称补偿 (已实现, 2026-06-03)
 
-**问题描述**：MPU6050 绑在食指上，食指绕掌指关节的左右摆动在生物力学上天然不对称——向外展的角速度和幅度通常大于向内收。这导致光标总是偏向运动范围大的那一侧，左右移动体验不均衡。
+分向灵敏度校准：Phase0 零偏 + Phase1 量程采集 + Phase2 四方向独立增益。
+每个方向的最大角速度归一化到相同 `TARGET_SPEED`，消除食指生物力学不对称。
 
-**讨论日期**：2026-06-03
+### ✅ P1 — VS Code IntelliSense 头文件报错 (已修复, 2026-06-03)
 
-**解决方案**：**分向灵敏度校准**
-- 校准阶段：让用户做全方位手指摆动，记录 X/Y/Z 各轴正负向的最大角速度
-- 运行时：根据角速度符号，自动选用对应方向的独立增益
-- 效果：将"你的最大摆幅"归一化到"对称的光标速度"，消除天然不对称
+修改 `.vscode/c_cpp_properties.json`，配置 STM32 项目的 8 个 includePath +
+`USE_HAL_DRIVER;STM32F103xB` 宏，compilerPath 指向 MinGW 解决 `stdio.h`。
 
-**实现要点**：
-- 状态机：3 阶段（零偏校准 → 量程采集 → 正常运行）
-- 四个方向的独立增益变量（Z正/Z负→dx, X正/X负→dy）
-- 改动范围：仅 main.c，不改其他文件
-
----
-
-### 🟡 P1 — VS Code IntelliSense 头文件找不到
-
-**问题描述**：VS Code 打开项目后，`#include "usb_device.h"` 等头文件报红波浪线，提示"无法打开源文件"。
-
-**根本原因**：`.vscode/c_cpp_properties.json` 配置为 Win32 + MinGW，与 STM32 ARM 项目完全无关。VS Code C/C++ 扩展没有配置正确的 IntelliSense 路径。
-
-**讨论日期**：2026-06-03
-
-**解决方案**：修改 `c_cpp_properties.json`，添加：
-- ARM GCC 编译器路径（或无编译器仅 IntelliSense 模式）
-- 所有头文件 Include Path：
-  ```
-  Core/Inc
-  USB_DEVICE/App
-  USB_DEVICE/Target
-  Drivers/STM32F1xx_HAL_Driver/Inc
-  Drivers/STM32F1xx_HAL_Driver/Inc/Legacy
-  Middlewares/ST/STM32_USB_Device_Library/Core/Inc
-  Middlewares/ST/STM32_USB_Device_Library/Class/HID/Inc
-  Drivers/CMSIS/Device/ST/STM32F1xx/Include
-  Drivers/CMSIS/Include
-  MDK-ARM/user
-  ```
-- 宏定义：`USE_HAL_DRIVER`, `STM32F103xB`
-
-> **注意**：不要在 Keil 项目中删改文件级编译选项（FileOption）——那在 Keil 内部编译是没问题的，只是 VS Code 需要单独配置 IntelliSense 路径。
-
----
-
-### 🟢 P2 — 细节优化（稍后处理）
+### 🟢 P2 — 待处理细节
 
 | # | 问题 | 位置 | 建议 |
 |---|------|------|------|
-| 1 | 魔数缺乏注释 (65.6, 0.75, 0.25) | main.c L159-172 | 添加常量宏定义和物理含义说明 |
-| 2 | MPU6050 初始化后无稳定延迟 | main.c L114-115 | `MPU6050_Init()` 后加 20-100ms 延时再校准 |
-| 3 | 校准循环精度损失 | main.c L121-123 | `Gyro_x/65.6` 循环内做除法引入截断误差，应在累加原始值后再除 |
-| 4 | `text_float` 未使用 | main.c L116 | 删除或标记为调试变量 |
-| 5 | DLPF 带宽过窄 (5Hz) | MPU6050.c L67 | 空中鼠标对延迟敏感，建议改为 0x04 (21Hz) 或 0x03 (44Hz) |
-| 6 | 零偏校准变量名不一致 | main.c L43 | `real_Gyro_dx` 实际存储的是平均值而非增量，建议改名为 `gyro_bias_x` |
-| 7 | HAL_Delay 放在外设初始化中间 | main.c L109 | 延时100ms 可移到所有 Init 之后一次完成 |
-| 8 | 全局变量过多集中在 main.c | main.c L32-44 | 考虑封装到结构体或单独模块 |
+| 1 | DLPF 带宽过窄 (5Hz) | MPU6050.c L67 | 空中鼠标对延迟敏感，建议改为 0x04 (21Hz) 或 0x03 (44Hz) |
+| 2 | LVBO.c/.h 空壳占位 | MDK-ARM/user/ | 清理无用文件或实现功能 |
+| 3 | HAL_Delay(100) 在 HAL_Init 中间 | main.c | 可选移到所有 Init 之后 |
 
 ---
 
@@ -123,5 +91,10 @@ TIM2 1KHz中断 → 每10次(~100Hz)置flag
 |------|------|
 | 2026-05-13 | USB HID 协议通信跑通，TIM 定时器正常，UART 通信正常 |
 | 2026-05-14 | MPU6050 I2C 通信正常，加入数据初始零偏校准和死区 |
-| 2026-06-03 | 发现食指运动不对称问题，讨论分向灵敏度校准方案 |
-| 2026-06-03 | VS Code IntelliSense 配置问题排查，记录修复方法 |
+| 2026-06-03 | P0: 实现分向灵敏度校准（3阶段状态机） |
+| 2026-06-03 | P1: 修复 VS Code IntelliSense 配置 |
+| 2026-06-03 | 修复零偏校准精度（原始值累加后一次除）、添加 MPU6050 上电稳定延时、魔数宏化 |
+
+---
+
+> 新对话快速恢复上下文：阅读 `SESSION_SUMMARY.md`
