@@ -43,3 +43,4 @@ mouse\main.o: D:\app\Keil5\ARM\ARMCC\Bin\..\include\stdlib.h
 mouse\main.o: D:\app\Keil5\ARM\ARMCC\Bin\..\include\string.h
 mouse\main.o: ../Core/Inc/gpio.h
 mouse\main.o: .\user\mpu6050.h
+mouse\main.o: D:\app\Keil5\ARM\ARMCC\Bin\..\include\math.h

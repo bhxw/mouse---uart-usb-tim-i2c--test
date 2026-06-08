@@ -28,15 +28,15 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <math.h>      /* sqrtf() for ballistics */
 
-/* ===== 空中鼠标：分向灵敏度校准 ===== */
+/* ===== 空中鼠标 P2 V2 — 弹道加速 + 亚像素 + 自动静止检测 ===== */
 
-/* 校准状态机 */
+/* ---- 系统状态 ---- */
 typedef enum {
-    CALIB_ZERO  = 0,   /* 阶段0: 静止零偏采集 */
-    CALIB_RANGE,       /* 阶段1: 全方位摆动，记录各方向最大角速度 */
-    RUNNING            /* 阶段2: 正常运行，使用分向增益 */
-} CalibState_t;
+    SYS_INIT = 0,      /* 自动静止检测 + 零偏采集 */
+    SYS_RUNNING        /* 正常运行 */
+} SysState_t;
 
 /* ---- 外设句柄 & 传感器原始数据 ---- */
 uint8_t       mouseReport[4] = {0};
@@ -45,30 +45,61 @@ int16_t       Acc_x  = 0, Acc_y  = 0, Acc_z  = 0;
 int16_t       Gyro_x = 0, Gyro_y = 0, Gyro_z = 0;
 uint8_t       flag_mpu6050 = 0;
 
-/* ---- 校准变量 ---- */
-CalibState_t  calib_state  = CALIB_ZERO;
-uint16_t      calib_cnt    = 0;
+/* ---- 校准参数 ---- */
 float         bias_x = 0.0f, bias_y = 0.0f, bias_z = 0.0f;  /* 零偏 (°/s) */
 
-/* 各方向最大角速度 (°/s)，初始 1.0 防除零 */
-float         max_z_pos = 1.0f, max_z_neg = 1.0f;   /* Z轴: 右(+)/左(-) */
-float         max_x_pos = 1.0f, max_x_neg = 1.0f;   /* X轴: 上(+)/下(-) */
-
-/* 分方向增益: 使每个方向的"最大舒适摆幅"映射到相同的目标光标速度 */
-float         gain_z_pos = 0.75f, gain_z_neg = 0.75f;  /* 右/左 */
-float         gain_x_pos = 0.25f, gain_x_neg = 0.25f;  /* 上/下 */
+/* 分方向增益: 出厂默认 (右利手食指生物力学经验值) */
+float         gain_z_pos = 0.60f, gain_z_neg = 0.90f;  /* 右/左 (左收1.5x补偿) */
+float         gain_x_pos = 0.30f, gain_x_neg = 0.30f;  /* 上/下 */
 
 /* ---- 实时角速度 (°/s)，去零偏后 ---- */
 float         gyro_x_dps = 0.0f, gyro_y_dps = 0.0f, gyro_z_dps = 0.0f;
 
-/* ---- 可调参数 ---- */
-#define CALIB_ZERO_SAMPLES   50      /* 零偏校准采样数 */
-#define CALIB_RANGE_SAMPLES  300     /* 量程校准采样数 (~3秒 @100Hz) */
-#define TARGET_SPEED         25.0f   /* 目标光标速度：最大摆幅时映射到此值 */
-#define DEAD_ZONE_DPS        3.0f    /* 角速度死区 (°/s)，低于此值视为静止 */
+/* ---- 亚像素累加器 (分数保持，消除量化不对称) ---- */
+static float  accum_x = 0.0f, accum_y = 0.0f;
 
-/* MPU6050 陀螺灵敏度常数: ±500°/s 量程 = 65.6 LSB/(°/s) */
-#define GYRO_SCALE           65.6f
+/* ---- 积分抗漂 ---- */
+static float  net_disp_x = 0.0f, net_disp_y = 0.0f;
+static uint16_t drift_timer = 0;
+
+/* ---- 可变参数宏 ---- */
+#define GYRO_SCALE            65.6f   /* MPU6050 ±500°/s 量程灵敏度 */
+#define DEAD_ZONE_DPS         4.0f    /* 陀螺级死区 (°/s)，微量零偏残余不累积 */
+
+/* 出厂默认增益 (可调) */
+#define GAIN_Z_POS_DEFAULT    0.60f   /* 右摆：食指外展，幅度大速度快 */
+#define GAIN_Z_NEG_DEFAULT    0.90f   /* 左摆：食指内收，1.5x 补偿不对称 */
+#define GAIN_X_POS_DEFAULT    0.30f   /* 上摆 */
+#define GAIN_X_NEG_DEFAULT    0.30f   /* 下摆 */
+
+/* 指针弹道加速 */
+#define BALLISTIC_THRESH      20.0f   /* 精密区上限 (°/s) */
+#define BALLISTIC_SCALE       0.6f    /* 弹道区缩放 (EXP固定1.5 → x*sqrtf(x)) */
+
+/* 自动静止检测 (上电初始化) */
+#define STILL_VAR_WINDOW      20      /* 方差窗口 (样本数) */
+#define STILL_VAR_THRESH      0.5f    /* 静止方差阈值 (°²/s²) */
+#define ZERO_SAMPLES          100     /* 零偏采集样本数 (~1秒 @100Hz) */
+#define ZERO_TIMEOUT          500     /* 静止等待超时 (帧数，~5秒) */
+
+/* 在线偏置跟踪 */
+#define BIAS_EMA_ALPHA        0.999f  /* EMA 系数 (τ ≈ 10秒 @100Hz) */
+#define BIAS_STILL_WINDOW     30      /* 连续静止帧数 */
+#define BIAS_STILL_VAR        0.3f    /* 在线静止判定 (°²/s²) */
+
+/* 积分抗漂 (安全网) */
+#define ANTI_DRIFT_WINDOW     500     /* 结算周期 (帧数，~5秒) */
+#define ANTI_DRIFT_THRESH     50.0f   /* 触发阈值 (累计像素) */
+#define ANTI_DRIFT_K          0.001f  /* 纠正增益 (°/s per px) */
+
+/* ---- 方差跟踪器 (O(1) 滑动窗口) ---- */
+typedef struct {
+    float buf[STILL_VAR_WINDOW];
+    float sum;
+    float sum_sq;
+    uint8_t idx;
+    uint8_t count;
+} VarTracker_t;
 
 /* USER CODE END Includes */
 
@@ -90,18 +121,78 @@ float         gyro_x_dps = 0.0f, gyro_y_dps = 0.0f, gyro_z_dps = 0.0f;
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+static SysState_t sys_state = SYS_INIT;
+static uint8_t   init_substate = 0;   /* 0=等待静止, 1=收集中 */
+static uint16_t  init_cnt = 0;
+static uint16_t  init_timeout = 0;
+static int32_t   init_sum_x = 0, init_sum_y = 0, init_sum_z = 0;
+static VarTracker_t vt_x, vt_y, vt_z;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
-
+static float apply_ballistics(float omega);
+static void  VarTracker_Init(VarTracker_t *vt);
+static void  VarTracker_Push(VarTracker_t *vt, float val);
+static float VarTracker_Variance(VarTracker_t *vt);
+static uint8_t VarTracker_IsStill(VarTracker_t *vt);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/* ---- 方差跟踪器实现 ---- */
+static void VarTracker_Init(VarTracker_t *vt)
+{
+    vt->sum   = 0.0f;
+    vt->sum_sq = 0.0f;
+    vt->idx   = 0;
+    vt->count = 0;
+}
+
+static void VarTracker_Push(VarTracker_t *vt, float val)
+{
+    if (vt->count >= STILL_VAR_WINDOW) {
+        float old = vt->buf[vt->idx];
+        vt->sum   -= old;
+        vt->sum_sq -= old * old;
+        vt->count--;
+    }
+    vt->buf[vt->idx] = val;
+    vt->sum   += val;
+    vt->sum_sq += val * val;
+    vt->idx = (vt->idx + 1) % STILL_VAR_WINDOW;
+    vt->count++;
+}
+
+static float VarTracker_Variance(VarTracker_t *vt)
+{
+    if (vt->count < 4) return 9999.0f;  /* 样本不足，返回大值 */
+    float mean = vt->sum / vt->count;
+    float var  = (vt->sum_sq / vt->count) - (mean * mean);
+    return (var > 0.0f) ? var : 0.0f;   /* 防浮点舍入负值 */
+}
+
+static uint8_t VarTracker_IsStill(VarTracker_t *vt)
+{
+    return (vt->count >= STILL_VAR_WINDOW)
+        && (VarTracker_Variance(vt) < STILL_VAR_THRESH);
+}
+
+/* ---- 指针弹道加速 ---- */
+static float apply_ballistics(float omega)
+{
+    float abs_w = (omega > 0.0f) ? omega : -omega;
+    if (abs_w <= BALLISTIC_THRESH)
+        return omega;   /* 精密区：线性 1:1 */
+
+    float sign   = (omega > 0.0f) ? 1.0f : -1.0f;
+    float excess = abs_w - BALLISTIC_THRESH;
+    /* EXP=1.5: powf(x,1.5) = x * sqrtf(x)，避免 powf() 开销 */
+    float boosted = BALLISTIC_THRESH + BALLISTIC_SCALE * excess * sqrtf(excess);
+    return sign * boosted;
+}
 /* USER CODE END 0 */
 
 /**
@@ -143,32 +234,26 @@ int main(void)
   HAL_Delay(50);   /* 等待 MPU6050 上电稳定 */
   HAL_TIM_Base_Start_IT(&htim2);
 
-  /* ===== 阶段0: 零偏校准 — 手指保持静止 ===== */
-  printf("AirMouse: Phase0 - keep finger still...\r\n");
-  {
-      int32_t sum_x = 0, sum_y = 0, sum_z = 0;
-      for (uint8_t i = 0; i < CALIB_ZERO_SAMPLES; i++) {
-          MPU6050_GetData((int16_t*)&Acc_x, (int16_t*)&Acc_y, (int16_t*)&Acc_z,
-                          (int16_t*)&Gyro_x, (int16_t*)&Gyro_y, (int16_t*)&Gyro_z);
-          sum_x += Gyro_x;   /* 累加原始ADC值，避免循环内除法精度损失 */
-          sum_y += Gyro_y;
-          sum_z += Gyro_z;
-      }
-      bias_x = (sum_x / (float)CALIB_ZERO_SAMPLES) / GYRO_SCALE;
-      bias_y = (sum_y / (float)CALIB_ZERO_SAMPLES) / GYRO_SCALE;
-      bias_z = (sum_z / (float)CALIB_ZERO_SAMPLES) / GYRO_SCALE;
-      printf("AirMouse: bias X=%.2f Y=%.2f Z=%.2f dps\r\n", bias_x, bias_y, bias_z);
-  }
+  /* 加载出厂默认增益 (无需用户校准) */
+  gain_z_pos = GAIN_Z_POS_DEFAULT;
+  gain_z_neg = GAIN_Z_NEG_DEFAULT;
+  gain_x_pos = GAIN_X_POS_DEFAULT;
+  gain_x_neg = GAIN_X_NEG_DEFAULT;
 
-  /* ===== 阶段1: 量程校准 — 手指做全方位摆动 ===== */
-  printf("AirMouse: Phase1 - move finger in ALL directions!\r\n");
-  calib_state = CALIB_RANGE;
-  calib_cnt   = 0;
+  /* 初始化方差跟踪器 + 自动静止检测状态 */
+  VarTracker_Init(&vt_x);
+  VarTracker_Init(&vt_y);
+  VarTracker_Init(&vt_z);
+  sys_state     = SYS_INIT;
+  init_substate = 0;
+  init_timeout  = 0;
 
   mouseReport[0] = 0x00;
   mouseReport[1] = 0;
   mouseReport[2] = 0;
   mouseReport[3] = 0;
+
+  printf("AirMouse V2: auto-init (keep sensor still)...\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -185,58 +270,158 @@ int main(void)
           gyro_y_dps = Gyro_y / GYRO_SCALE - bias_y;
           gyro_z_dps = Gyro_z / GYRO_SCALE - bias_z;
 
-          switch (calib_state) {
+          /* ================================================================ */
+          /*  自动静止检测 — INIT 阶段                                        */
+          /* ================================================================ */
+          if (sys_state == SYS_INIT) {
 
-          /* ---- 阶段1: 量程采集 ---- */
-          case CALIB_RANGE:
-              /* 更新各方向最大角速度 (取绝对值) */
-              if (gyro_z_dps > max_z_pos) max_z_pos = gyro_z_dps;
-              if (gyro_z_dps < -max_z_neg) max_z_neg = -gyro_z_dps;
-              if (gyro_x_dps > max_x_pos) max_x_pos = gyro_x_dps;
-              if (gyro_x_dps < -max_x_neg) max_x_neg = -gyro_x_dps;
+              VarTracker_Push(&vt_x, gyro_x_dps);
+              VarTracker_Push(&vt_y, gyro_y_dps);
+              VarTracker_Push(&vt_z, gyro_z_dps);
 
-              if (++calib_cnt >= CALIB_RANGE_SAMPLES) {
-                  /* 计算分向增益: gain = TARGET / max，将各方向最大值归一化到相同光标速度 */
-                  gain_z_pos = TARGET_SPEED / max_z_pos;
-                  gain_z_neg = TARGET_SPEED / max_z_neg;
-                  gain_x_pos = TARGET_SPEED / max_x_pos;
-                  gain_x_neg = TARGET_SPEED / max_x_neg;
-                  calib_state = RUNNING;
-                  printf("AirMouse: Phase2 - RUNNING!\r\n");
-                  printf("  max: Z+=%.0f Z-=%.0f X+=%.0f X-=%.0f dps\r\n",
-                         max_z_pos, max_z_neg, max_x_pos, max_x_neg);
-                  printf("  gain: Z+=%.3f Z-=%.3f X+=%.3f X-=%.3f\r\n",
-                         gain_z_pos, gain_z_neg, gain_x_pos, gain_x_neg);
+              switch (init_substate) {
+
+              case 0:   /* 等待传感器静止 */
+                  if (VarTracker_IsStill(&vt_x) &&
+                      VarTracker_IsStill(&vt_y) &&
+                      VarTracker_IsStill(&vt_z)) {
+                      init_substate = 1;
+                      init_cnt      = 0;
+                      init_sum_x = init_sum_y = init_sum_z = 0;
+                      printf("  still detected, sampling bias...\r\n");
+                  } else if (++init_timeout >= ZERO_TIMEOUT) {
+                      /* 超时：用零偏=0，直接进入运行 */
+                      bias_x = bias_y = bias_z = 0.0f;
+                      sys_state = SYS_RUNNING;
+                      printf("  timeout! bias=0, RUNNING\r\n");
+                  }
+                  break;
+
+              case 1:   /* 采集零偏样本 */
+                  init_sum_x += Gyro_x;
+                  init_sum_y += Gyro_y;
+                  init_sum_z += Gyro_z;
+
+                  if (++init_cnt >= ZERO_SAMPLES) {
+                      bias_x = (init_sum_x / (float)ZERO_SAMPLES) / GYRO_SCALE;
+                      bias_y = (init_sum_y / (float)ZERO_SAMPLES) / GYRO_SCALE;
+                      bias_z = (init_sum_z / (float)ZERO_SAMPLES) / GYRO_SCALE;
+                      sys_state = SYS_RUNNING;
+                      printf("  bias X=%.2f Y=%.2f Z=%.2f dps — RUNNING\r\n",
+                             bias_x, bias_y, bias_z);
+                  } else {
+                      /* 采集期间检测是否用户动了传感器 */
+                      float var_max = VarTracker_Variance(&vt_x);
+                      if (VarTracker_Variance(&vt_y) > var_max) var_max = VarTracker_Variance(&vt_y);
+                      if (VarTracker_Variance(&vt_z) > var_max) var_max = VarTracker_Variance(&vt_z);
+                      if (var_max > STILL_VAR_THRESH * 3.0f) {
+                          /* 传感器被移动，回到等待静止状态 */
+                          init_substate = 0;
+                          init_timeout  = ZERO_TIMEOUT / 2;  /* 加速重试 */
+                          printf("  moved! retry...\r\n");
+                      }
+                  }
+                  break;
               }
-              break;
+          }
 
-          /* ---- 阶段2: 正常运行 ---- */
-          case RUNNING: {
-              int8_t dx = 0, dy = 0;
+          /* ================================================================ */
+          /*  正常运行 — RUNNING                                               */
+          /* ================================================================ */
+          else {
 
-              /* Z轴角速度 → 水平光标 (dx)：根据符号选用左/右增益 */
-              if (gyro_z_dps > DEAD_ZONE_DPS)
-                  dx = -(int8_t)(gain_z_pos * gyro_z_dps);
-              else if (gyro_z_dps < -DEAD_ZONE_DPS)
-                  dx = -(int8_t)(gain_z_neg * gyro_z_dps);
+              /* --- 0. 陀螺级死区：滤除微量零偏残余 --- */
+              if (gyro_x_dps > -DEAD_ZONE_DPS && gyro_x_dps < DEAD_ZONE_DPS)
+                  gyro_x_dps = 0.0f;
+              if (gyro_z_dps > -DEAD_ZONE_DPS && gyro_z_dps < DEAD_ZONE_DPS)
+                  gyro_z_dps = 0.0f;
 
-              /* X轴角速度 → 垂直光标 (dy)：根据符号选用上/下增益 */
-              if (gyro_x_dps > DEAD_ZONE_DPS)
-                  dy = -(int8_t)(gain_x_pos * gyro_x_dps);
-              else if (gyro_x_dps < -DEAD_ZONE_DPS)
-                  dy = -(int8_t)(gain_x_neg * gyro_x_dps);
+              /* --- 1. 分向增益预缩放 --- */
+              float omega_x = (gyro_x_dps > 0.0f)
+                              ? gain_x_pos * gyro_x_dps
+                              : gain_x_neg * gyro_x_dps;
+              float omega_z = (gyro_z_dps > 0.0f)
+                              ? gain_z_pos * gyro_z_dps
+                              : gain_z_neg * gyro_z_dps;
 
-              /* 仅在光标有位移时发送HID报告 */
+              /* --- 2. 指针弹道加速 --- */
+              float ball_x = apply_ballistics(omega_x);
+              float ball_z = apply_ballistics(omega_z);
+
+              /* --- 3. 方向映射 (Z→水平dx, X→垂直dy) --- */
+              float raw_dx = -ball_z;
+              float raw_dy = -ball_x;
+
+              /* --- 4. 亚像素累加器 (分数保持，消除量化不对称) --- */
+              accum_x += raw_dx;
+              accum_y += raw_dy;
+              int8_t dx = (int8_t)accum_x;
+              int8_t dy = (int8_t)accum_y;
+              accum_x -= dx;
+              accum_y -= dy;
+
+              /* --- 5. 死区 + HID 发送 --- */
               if (dx != 0 || dy != 0) {
                   mouseReport[1] = dx;
                   mouseReport[2] = dy;
-                  USBD_HID_SendReport(&hUsbDeviceFS, (uint8_t*)mouseReport, sizeof(mouseReport));
-              }
-              break;
-          }
+                  USBD_HID_SendReport(&hUsbDeviceFS, (uint8_t*)mouseReport,
+                                      sizeof(mouseReport));
 
-          default:
-              break;
+                  /* 积分抗漂：仅在有发送时累计 */
+                  net_disp_x += dx;
+                  net_disp_y += dy;
+              }
+
+              /* --- 6. 在线偏置 EMA 跟踪 (静止时微调 bias) --- */
+              {
+                  static uint8_t  ema_still_cnt = 0;
+                  static uint32_t ema_sum_x = 0, ema_sum_z = 0;
+                  static uint8_t  ema_collecting = 0;
+
+                  /* 简化的静止检测：用角速度的绝对值判断 */
+                  float ax = (gyro_x_dps > 0.0f) ? gyro_x_dps : -gyro_x_dps;
+                  float az = (gyro_z_dps > 0.0f) ? gyro_z_dps : -gyro_z_dps;
+
+                  if (ax < BIAS_STILL_VAR && az < BIAS_STILL_VAR) {
+                      if (!ema_collecting) {
+                          ema_collecting = 1;
+                          ema_sum_x = 0;
+                          ema_sum_z = 0;
+                          ema_still_cnt = 0;
+                      }
+                      ema_sum_x += Gyro_x;
+                      ema_sum_z += Gyro_z;
+                      ema_still_cnt++;
+
+                      if (ema_still_cnt >= BIAS_STILL_WINDOW) {
+                          float inst_x = (ema_sum_x / (float)BIAS_STILL_WINDOW) / GYRO_SCALE;
+                          float inst_z = (ema_sum_z / (float)BIAS_STILL_WINDOW) / GYRO_SCALE;
+                          bias_x = BIAS_EMA_ALPHA * bias_x + (1.0f - BIAS_EMA_ALPHA) * inst_x;
+                          bias_z = BIAS_EMA_ALPHA * bias_z + (1.0f - BIAS_EMA_ALPHA) * inst_z;
+                          ema_collecting = 0;
+                      }
+                  } else {
+                      ema_collecting = 0;
+                  }
+              }
+
+              /* --- 7. 积分抗漂 (5秒结算) --- */
+              if (++drift_timer >= ANTI_DRIFT_WINDOW) {
+                  drift_timer = 0;
+
+                  float ndx = (net_disp_x > 0.0f) ? net_disp_x : -net_disp_x;
+                  float ndy = (net_disp_y > 0.0f) ? net_disp_y : -net_disp_y;
+
+                  if (ndx > ANTI_DRIFT_THRESH) {
+                      bias_z -= net_disp_x * ANTI_DRIFT_K;
+                  }
+                  if (ndy > ANTI_DRIFT_THRESH) {
+                      bias_x -= net_disp_y * ANTI_DRIFT_K;
+                  }
+
+                  net_disp_x = 0.0f;
+                  net_disp_y = 0.0f;
+              }
           }
       }
       //HAL_Delay(10);
